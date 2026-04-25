@@ -1,0 +1,378 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.integrate import solve_ivp
+import logging
+import json
+from datetime import datetime
+
+# Setup reproducibility logging
+logging.basicConfig(filename='mseir_simulation.log', level=logging.INFO,
+                    format='%(asctime)s - %(message)s')
+
+# ================= EVENT FACTORY =================
+def make_events(K, theta_scrubbing, theta_escalation):
+    """Create event functions with explicit parameters."""
+    def event_scrubbing(t, y, *args):
+        return np.sum(y[2*K : 3*K]) - theta_scrubbing
+    event_scrubbing.terminal = True
+    event_scrubbing.direction = 1
+
+    def event_escalation(t, y, *args):
+        return np.sum(y[2*K : 3*K]) - theta_escalation
+    event_escalation.terminal = True
+    event_escalation.direction = 1
+
+    return event_scrubbing, event_escalation
+
+# ================= CONFIGURATION =================
+class MSEIRConfig:
+    def __init__(self):
+        self.K = 3
+        self.N_k = np.array([7000.0, 2000.0, 1000.0])
+        self.N_total = np.sum(self.N_k)
+        
+        # SYNTHETIC topology matrix for proof-of-concept
+        self.W = np.array([
+            [0.60, 0.25, 0.15],
+            [0.20, 0.50, 0.30],
+            [0.10, 0.30, 0.60]
+        ])
+        
+        self.beta0 = np.array([0.50, 0.40, 0.45])
+        self.beta_amp = 0.15
+        self.beta_freq = 0.015
+        self.sigma = np.array([0.40, 0.30, 0.35])
+        
+        self.gamma_max_base = 0.25
+        self.K_D = 2500.0
+        self.alpha_base = 0.025
+        self.D_max = 8000.0
+        self.eta = 0.03
+        self.delta = 0.05
+        
+        self.gamma_max = self.gamma_max_base
+        self.alpha = self.alpha_base
+        
+        self.mu = np.array([0.01, 0.005, 0.008])
+        self.omega = 0.003
+        
+        self.theta_scrubbing = 600.0
+        self.theta_escalation = 900.0
+        
+        self.unit_description = "1 bot ≡ 1 normalized load unit; 1 capacity unit ≡ scrubbing throughput for 1 bot"
+        
+        self.metadata = {
+            'timestamp': datetime.now().isoformat(),
+            'version': '1.7',
+            'description': 'M-SEIR demonstration with corrected truncation and visualization',
+            'python_version': '3.8+',
+            'dependencies': ['numpy>=1.24.0', 'scipy>=1.10.0', 'matplotlib>=3.7.0']
+        }
+
+    def beta_t(self, t, k):
+        return self.beta0[k] * (1.0 + self.beta_amp * np.sin(self.beta_freq * t))
+
+    def gamma_t(self, D):
+        D_safe = max(D, 1e-3)
+        return self.gamma_max * (D_safe / (D_safe + self.K_D))
+
+    def reset_parameters(self):
+        self.gamma_max = self.gamma_max_base
+        self.alpha = self.alpha_base
+    
+    def to_dict(self):
+        return {
+            'K': self.K, 'N_k': self.N_k.tolist(), 'N_total': self.N_total,
+            'W': self.W.tolist(), 'beta0': self.beta0.tolist(),
+            'beta_amp': self.beta_amp, 'beta_freq': self.beta_freq,
+            'sigma': self.sigma.tolist(), 'gamma_max_base': self.gamma_max_base,
+            'K_D': self.K_D, 'alpha_base': self.alpha_base, 'D_max': self.D_max,
+            'eta': self.eta, 'delta': self.delta, 'mu': self.mu.tolist(),
+            'omega': self.omega, 'theta_scrubbing': self.theta_scrubbing,
+            'theta_escalation': self.theta_escalation, 'metadata': self.metadata
+        }
+
+# ================= MATHEMATICAL MODELS =================
+def mseir_ode(t, y, cfg, K):
+    S = y[0:K]
+    E = y[K:2*K]
+    I = y[2*K:3*K]
+    R = y[3*K:4*K]
+    D = y[4*K]
+    
+    beta_vals = np.array([cfg.beta_t(t, k) for k in range(K)])
+    I_norm = I / cfg.N_k
+    lambda_k = beta_vals * (cfg.W @ I_norm)
+    
+    gamma_val = cfg.gamma_t(D)
+    
+    dS = -lambda_k * S + cfg.omega * R + cfg.mu * I
+    dE = lambda_k * S - cfg.sigma * E
+    dI = cfg.sigma * E - gamma_val * I - cfg.mu * I
+    dR = gamma_val * I - cfg.omega * R
+    dD = cfg.alpha * (cfg.D_max - D) - cfg.eta * np.sum(I) - cfg.delta * D
+    
+    return np.concatenate([dS, dE, dI, dR, [dD]])
+
+def homogeneous_seir_ode(t, y, cfg, K=None):
+    """Homogeneous baseline (K=1). K accepted but unused for solve_ivp compatibility."""
+    S, E, I, R, D = y
+    w = cfg.N_k / cfg.N_total
+    beta_agg = np.dot(w, cfg.beta0) * (1.0 + cfg.beta_amp * np.sin(cfg.beta_freq * t))
+    sigma_agg = np.dot(w, cfg.sigma)
+    mu_agg = np.dot(w, cfg.mu)
+    
+    lambda_h = beta_agg * (I / cfg.N_total)
+    gamma_val = cfg.gamma_t(D)
+    
+    dS = -lambda_h * S + cfg.omega * R + mu_agg * I
+    dE = lambda_h * S - sigma_agg * E
+    dI = sigma_agg * E - gamma_val * I - mu_agg * I
+    dR = gamma_val * I - cfg.omega * R
+    dD = cfg.alpha * (cfg.D_max - D) - cfg.eta * I - cfg.delta * D
+    
+    return [dS, dE, dI, dR, dD]
+
+# ================= PIECEWISE INTEGRATION =================
+def run_piecewise_simulation(ode_func, events, K, cfg, y0, t_span, t_eval, apply_events=True):
+    t_all, y_all = [], []
+    event_times = {'scrubbing': None, 'escalation': None}
+    param_history = []
+    escalation_applied = False
+    
+    # Phase 1
+    sol1 = solve_ivp(ode_func, (t_span[0], t_span[1]), y0, args=(cfg, K),
+                     t_eval=t_eval, method='RK45', rtol=1e-5, atol=1e-7,
+                     events=events[0] if apply_events else None,
+                     dense_output=True)
+    
+    if apply_events and len(sol1.t_events[0]) > 0:
+        t_event1 = sol1.t_events[0][0]
+        y_at_event = sol1.sol(t_event1)
+        
+        # Mask-based truncation to retain only points strictly before event
+        mask = sol1.t < t_event1
+        t_all.append(sol1.t[mask])
+        y_all.append(sol1.y[:, mask])
+        event_times['scrubbing'] = t_event1
+        
+        cfg.gamma_max = cfg.gamma_max_base * 1.6
+        param_history.append(('scrubbing', t_event1, cfg.gamma_max, cfg.alpha))
+        
+        # Threshold guard check
+        I_total_at_event = np.sum(y_at_event[2*K : 3*K])
+        if I_total_at_event > cfg.theta_escalation:
+            cfg.alpha = cfg.alpha_base * 1.8
+            param_history.append(('escalation', t_event1, cfg.gamma_max, cfg.alpha))
+            escalation_applied = True
+            event_times['escalation'] = t_event1
+        
+        esc_event = events[1] if (apply_events and not escalation_applied) else None
+        sol2 = solve_ivp(ode_func, (t_event1, t_span[1]), y_at_event, args=(cfg, K),
+                         t_eval=t_eval[t_eval > t_event1], method='RK45', rtol=1e-5, atol=1e-7,
+                         events=esc_event, dense_output=True)
+        
+        if not escalation_applied and len(sol2.t_events[0]) > 0:
+            t_event2 = sol2.t_events[0][0]
+            y_at_event2 = sol2.sol(t_event2)
+            
+            # Mask-based truncation for Phase 2 -> Phase 3
+            mask = sol2.t < t_event2
+            t_all.append(sol2.t[mask])
+            y_all.append(sol2.y[:, mask])
+            event_times['escalation'] = t_event2
+            escalation_applied = True
+            
+            cfg.alpha = cfg.alpha_base * 1.8
+            param_history.append(('escalation', t_event2, cfg.gamma_max, cfg.alpha))
+            
+            sol3 = solve_ivp(ode_func, (t_event2, t_span[1]), y_at_event2, args=(cfg, K),
+                             t_eval=t_eval[t_eval > t_event2], method='RK45', rtol=1e-5, atol=1e-7,
+                             dense_output=True)
+            t_all.append(sol3.t)
+            y_all.append(sol3.y)
+        else:
+            t_all.append(sol2.t)
+            y_all.append(sol2.y)
+    else:
+        t_all.append(sol1.t)
+        y_all.append(sol1.y)
+    
+    t_final = np.concatenate(t_all)
+    y_final = np.concatenate(y_all, axis=1)
+    
+    return t_final, y_final, event_times, param_history
+
+# ================= SENSITIVITY ANALYSIS =================
+def run_sensitivity_analysis():
+    """
+    Sensitivity sweep varying beta0 and W structure by ±20%.
+    Uses asymmetric off-diagonal perturbation to alter row proportions.
+    """
+    print("\n" + "="*70)
+    print("SENSITIVITY ANALYSIS")
+    print("="*70)
+    logging.info("Starting sensitivity analysis")
+    
+    cfg = MSEIRConfig()
+    t_span = (0, 250)
+    t_eval = np.linspace(*t_span, 2000)
+    perturbations = [-0.20, 0.0, 0.20]
+    results = []
+    grid_div = np.zeros((3, 3))
+    
+    E0 = np.array([200.0, 50.0, 30.0])
+    I0 = np.array([100.0, 30.0, 20.0])
+    R0 = np.zeros(cfg.K)
+    S0 = cfg.N_k - E0 - I0 - R0
+    y0 = np.concatenate([S0, E0, I0, R0, [50.0]])
+    y0_hom = [float(np.sum(S0)), float(np.sum(E0)), float(np.sum(I0)), 0.0, 50.0]
+    
+    for i, p_beta in enumerate(perturbations):
+        for j, p_W in enumerate(perturbations):
+            cfg_pert = MSEIRConfig()
+            cfg_pert.beta0 = cfg.beta0 * (1 + p_beta)
+            
+            # Asymmetric structural perturbation
+            W_pert = cfg.W.copy()
+            for row in range(3):
+                off_diag = [c for c in range(3) if c != row]
+                W_pert[row, off_diag[0]] *= (1 + p_W)
+                W_pert[row, off_diag[1]] *= (1 - p_W)
+            W_pert = np.maximum(W_pert, 1e-6)
+            cfg_pert.W = W_pert / W_pert.sum(axis=1, keepdims=True)
+            
+            # Run multi-class
+            events_3 = make_events(3, cfg_pert.theta_scrubbing, cfg_pert.theta_escalation)
+            t_het, y_het, _, _ = run_piecewise_simulation(
+                mseir_ode, events_3, 3, cfg_pert, y0, t_span, t_eval, apply_events=True)
+            peak_het = np.max(np.sum(y_het[6:9, :], axis=0))
+            
+            # Run homogeneous
+            cfg_pert.reset_parameters()
+            events_1 = make_events(1, cfg_pert.theta_scrubbing, cfg_pert.theta_escalation)
+            t_hom, y_hom, _, _ = run_piecewise_simulation(
+                homogeneous_seir_ode, events_1, 1, cfg_pert, y0_hom, t_span, t_eval, apply_events=True)
+            peak_hom = np.max(y_hom[2, :])
+            
+            divergence = abs(peak_het - peak_hom) / peak_hom * 100
+            grid_div[i, j] = divergence
+            results.append({'beta_pert': p_beta, 'W_pert': p_W, 'divergence': divergence})
+            print(f"  β×{1+p_beta:.2f}, W×{1+p_W:.2f}: Δ={divergence:.2f}%")
+    
+    divs = [r['divergence'] for r in results]
+    stats = {'min': min(divs), 'max': max(divs), 'mean': np.mean(divs)}
+    print(f"\n  Divergence Range: {stats['min']:.2f}% - {stats['max']:.2f}%")
+    print(f"  Mean Divergence: {stats['mean']:.2f}%")
+    logging.info(f"Sensitivity stats: min={stats['min']:.2f}, max={stats['max']:.2f}, mean={stats['mean']:.2f}")
+    
+    return results, grid_div, stats
+
+# ================= SIMULATION EXECUTION =================
+def run_simulation():
+    cfg = MSEIRConfig()
+    E0 = np.array([200.0, 50.0, 30.0])
+    I0 = np.array([100.0, 30.0, 20.0])
+    R0 = np.zeros(cfg.K)
+    S0 = cfg.N_k - E0 - I0 - R0
+    y0 = np.concatenate([S0, E0, I0, R0, [50.0]])
+    t_span = (0, 250)
+    t_eval = np.linspace(*t_span, 2000)
+    
+    print("="*70)
+    print("M-SEIR Demonstration (Policy-Matched Baseline)")
+    print("="*70)
+    logging.info("M-SEIR Demonstration Started")
+    
+    cfg.reset_parameters()
+    events_3 = make_events(3, cfg.theta_scrubbing, cfg.theta_escalation)
+    t_het, y_het, event_times_het, param_history_het = run_piecewise_simulation(
+        mseir_ode, events_3, 3, cfg, y0, t_span, t_eval, apply_events=True)
+    I_total_het = np.sum(y_het[6:9, :], axis=0)
+    
+    print("\n[2] Running homogeneous baseline...")
+    y0_hom = [float(np.sum(S0)), float(np.sum(E0)), float(np.sum(I0)), 0.0, 50.0]
+    cfg.reset_parameters()
+    events_1 = make_events(1, cfg.theta_scrubbing, cfg.theta_escalation)
+    t_hom, y_hom, _, _ = run_piecewise_simulation(
+        homogeneous_seir_ode, events_1, 1, cfg, y0_hom, t_span, t_eval, apply_events=True)
+    I_hom = y_hom[2, :]
+    
+    peak_idx = np.argmax(I_total_het)
+    t_suppression = t_het[peak_idx]
+    peak_diff = abs(np.max(I_total_het) - np.max(I_hom)) / np.max(I_hom) * 100
+    
+    print(f"\nRESULTS: Suppression t={t_suppression:.1f}h, Peak Diff={peak_diff:.1f}%")
+    
+    results, grid_div, stats = run_sensitivity_analysis()
+    
+    # Save artifacts
+    with open('mseir_config.json', 'w') as f: json.dump(cfg.to_dict(), f, indent=2)
+    with open('mseir_sensitivity.json', 'w') as f: json.dump({'grid': grid_div.tolist(), 'results': results, 'stats': stats}, f, indent=2)
+    print("\nArtifacts saved: mseir_config.json, mseir_sensitivity.json, mseir_simulation.log")
+    
+    generate_plots(t_het, y_het, I_hom, I_total_het, t_suppression, 
+                   peak_idx, cfg, event_times_het, param_history_het, 
+                   peak_diff, grid_div, stats)
+
+# ================= VISUALIZATION =================
+def generate_plots(t, y_het, I_hom, I_total_het, t_suppression, 
+                   peak_idx, cfg, event_times, param_history, peak_diff, grid_div, stats):
+    fig, axes = plt.subplots(2, 2, figsize=(16, 14), 
+                             gridspec_kw={'height_ratios': [1, 1], 'width_ratios': [1, 1], 'hspace': 0.25, 'wspace': 0.25})
+    
+    fig.suptitle('M-SEIR: Structural Proof-of-Concept Demonstration', fontsize=16, fontweight='bold')
+    
+    class_names = ['IoT', 'Enterprise', 'Cloud']
+    class_colors = ['darkorange', 'royalblue', 'forestgreen']
+    I_het = y_het[6:9, :]
+    D_het = y_het[12, :]
+    
+    # Panel (a)
+    ax1 = axes[0, 0]
+    for k in range(3): ax1.plot(t, I_het[k], linestyle='-', linewidth=2, color=class_colors[k], alpha=0.8, label=f'{class_names[k]}')
+    ax1.plot(t, I_total_het, linewidth=3, color='red', alpha=0.9, label='Total Multi-Class')
+    ax1.plot(t, I_hom, linestyle=':', linewidth=2.5, color='black', alpha=0.7, label='Homogeneous Baseline')
+    ax1.set_ylabel('Node Count'); ax1.legend(fontsize=8, loc='upper right'); ax1.grid(True, ls='--', alpha=0.4)
+    ax1.set_title(f'(a) Topology-Induced Divergence: Δ_peak = {peak_diff:.1f}%', fontsize=12)
+    
+    # Panel (b)
+    ax2 = axes[0, 1]
+    ax2_twin = ax2.twinx()
+    ax2.fill_between(t, 0, D_het, alpha=0.2, color='mediumpurple')
+    ax2.plot(t, D_het, linewidth=2.5, color='mediumpurple', label='Capacity D(t)')
+    gamma_vals = np.array([cfg.gamma_t(d) for d in D_het])
+    ax2_twin.plot(t, gamma_vals, linewidth=3, color='crimson', linestyle='-', label='Recovery Rate γ(D)')
+    ax2.set_ylabel('Capacity'); ax2_twin.set_ylabel('Recovery Rate γ')
+    ax2.legend(loc='upper right', fontsize=8); ax2.grid(True, ls='--', alpha=0.4)
+    ax2.set_title('(b) Mitigation Feedback & Piecewise Adjustments', fontsize=12)
+    
+    # Panel (c)
+    ax3 = axes[1, 0]
+    ax3.plot(t, I_total_het, linewidth=3, color='firebrick')
+    ax3.axvline(x=t_suppression, color='darkred', linestyle='-.', alpha=0.7)
+    ax3.text(t_suppression+5, max(I_total_het)*0.9, f'Suppression Point\n(t={t_suppression:.1f}h)', fontsize=9, bbox=dict(boxstyle='round', fc='wheat', alpha=0.6))
+    ax3.set_xlabel('Time (Hours)'); ax3.set_ylabel('Active Bots'); ax3.grid(True, ls='--', alpha=0.4)
+    ax3.set_title('(c) Attacker-Defender Coevolution', fontsize=12)
+    
+    # Panel (d) Sensitivity Heatmap
+    ax4 = axes[1, 1]
+    # Use 'Blues' colormap with fixed range to avoid exaggerating small variations
+    cax = ax4.imshow(grid_div, cmap='Blues', aspect='auto', origin='lower', vmin=4.0, vmax=6.0)
+    fig.colorbar(cax, ax=ax4, label='Peak Divergence (%)', shrink=0.8)
+    ax4.set_xticks([0, 1, 2]); ax4.set_yticks([0, 1, 2])
+    ax4.set_xticklabels(['-20%', '0%', '+20%']); ax4.set_yticklabels(['-20%', '0%', '+20%'])
+    ax4.set_xlabel('W Perturbation'); ax4.set_ylabel('β₀ Perturbation')
+    for i in range(3):
+        for j in range(3):
+            ax4.text(j, i, f'{grid_div[i, j]:.1f}%', ha='center', va='center', color='black', fontsize=9)
+    ax4.set_title(f'(d) Sensitivity Analysis\nRange: {stats["min"]:.1f}%-{stats["max"]:.1f}%, Mean: {stats["mean"]:.1f}%', fontsize=12)
+    
+    fig.text(0.5, 0.01, f"Note: {cfg.unit_description} | Both models use identical event protocol", ha='center', fontsize=9, style='italic')
+    
+    plt.savefig('MSEIR_Final_Demonstration.png', dpi=300, bbox_inches='tight')
+    print("Image saved: MSEIR_Final_Demonstration.png")
+    plt.show()
+
+if __name__ == '__main__':
+    run_simulation()
